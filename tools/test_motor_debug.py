@@ -3,7 +3,7 @@
     python tools/test_motor_debug.py
 
 Runs the real HTTP server against a fake serial port, and a Python model of the
-receiver's pollSerial()/deadman logic against the same bytes. Nothing here
+receiver's pollSerial() latching logic against the same bytes. Nothing here
 touches hardware.
 """
 import json
@@ -38,8 +38,8 @@ class FakeSerial:
         self.is_open = False
 
 
-# ---- model of the receiver's parser + deadman (firmware/servo-receiver) ----
-MANUAL_HOLD_MS = 400
+# ---- model of the receiver's parser (firmware/servo-receiver) ----
+# Manual jog is LATCHED: a command holds until the next one. There is no deadman.
 DEADBAND, SPEED_SPAN, STOP_US = 20, 400, 1500
 
 
@@ -48,29 +48,34 @@ class Receiver:
         self.buf = ""
         self.bad = False
         self.intent = 0
-        self.until = 0.0
+        self.active = False          # manualActive: latched by any m, cleared by a
 
-    def feed(self, data, now):
+    def feed(self, data):
         for c in data.decode():
             if c in "\n\r":
-                if not self.bad and len(self.buf) >= 2 and self.buf[0] == "m":
-                    try:
-                        self.intent = max(-1000, min(1000, int(self.buf[1:])))
-                        self.until = now + MANUAL_HOLD_MS / 1000.0
-                    except ValueError:
-                        pass          # non-numeric payload: ignore, stay safe
+                if not self.bad and len(self.buf) >= 1:
+                    b = self.buf
+                    if b[0] == "m" and len(b) >= 2:
+                        try:
+                            self.intent = max(-1000, min(1000, int(b[1:])))
+                            self.active = True
+                        except ValueError:
+                            pass         # non-numeric payload: ignore, stay put
+                    elif len(b) == 1 and b == "a":
+                        self.active = False
+                        self.intent = 0
                 self.buf = ""
                 self.bad = False
             elif self.bad:
-                pass                  # poisoned line: discard up to the newline
+                pass                     # poisoned line: discard up to the newline
             elif len(self.buf) < 15:
                 self.buf += c
             else:
                 self.bad = True
         return self
 
-    def us(self, now):
-        if now >= self.until:                       # deadman expired
+    def us(self):
+        if not self.active:              # EMG path (modelled here as stopped)
             return STOP_US
         if abs(self.intent) < DEADBAND:
             return STOP_US
@@ -87,14 +92,13 @@ def main():
 
     get = lambda p: urllib.request.urlopen(base + p, timeout=3).read()
 
+    # ---- server: one request -> one serial command, latched ----
     assert b"servo jog" in get("/"), "page must render"
 
-    r = json.loads(get("/cmd?v=600"))
-    assert r["ok"] and r["v"] == 600
+    assert json.loads(get("/cmd?v=600"))["v"] == 600
     assert M.ser.written.endswith(b"m600\n"), M.ser.written
-
-    json.loads(get("/cmd?v=-600")); assert M.ser.written.endswith(b"m-600\n")
-    json.loads(get("/cmd?v=0"));    assert M.ser.written.endswith(b"m0\n")
+    get("/cmd?v=-600"); assert M.ser.written.endswith(b"m-600\n")
+    get("/cmd?v=0");    assert M.ser.written.endswith(b"m0\n")
 
     # clamping and junk must never produce an out-of-range command
     assert json.loads(get("/cmd?v=99999"))["v"] == 1000
@@ -104,40 +108,38 @@ def main():
 
     t = json.loads(get("/telemetry"))
     assert t["open"] is True and isinstance(t["lines"], list)
+    assert M.Handler.protocol_version == "HTTP/1.1", "keep-alive must be on"
 
-    # ---- receiver-side: the deadman is what actually keeps this safe ----
+    # ---- receiver: latched, no deadman ----
     rx = Receiver()
-    t0 = 1000.0
-    rx.feed(b"m600\n", t0)
-    assert rx.us(t0) > STOP_US, "command must drive"
-    assert rx.us(t0 + 0.399) > STOP_US, "still driving inside the hold window"
-    assert rx.us(t0 + 0.401) == STOP_US, "DEADMAN: must stop 400 ms after silence"
+    rx.feed(b"m600\n")
+    assert rx.us() > STOP_US, "a command must drive"
+    assert rx.us() > STOP_US, "and HOLD indefinitely — no deadman"
+    rx.feed(b"m0\n")
+    assert rx.us() == STOP_US, "m0 must stop"
 
-    # a held button: repeats at 120 ms keep it alive continuously
-    now = t0
-    for _ in range(20):
-        rx.feed(b"m600\n", now)
-        now += 0.120
-        assert rx.us(now) > STOP_US, "held button must not stutter"
-    assert rx.us(now + 0.5) == STOP_US, "release -> stops"
+    rx.feed(b"m-600\n")
+    assert rx.us() < STOP_US, "reverse drives the other way"
+    rx.feed(b"a\n")                       # hand back to the EMG path
+    assert rx.us() == STOP_US, "'a' must release manual"
 
     # garbage from a serial monitor must never move the motor
     rx2 = Receiver()
-    for junk in (b"hello\n", b"\n", b"m\n", b"xyz600\n", b"600\n", b"m\n\n"):
-        rx2.feed(junk, t0)
-    assert rx2.us(t0) == STOP_US, "junk must not drive the motor"
+    for junk in (b"hello\n", b"\n", b"m\n", b"xyz600\n", b"600\n", b"abc\n"):
+        rx2.feed(junk)
+    assert rx2.us() == STOP_US and not rx2.active, "junk must not drive or latch"
 
-    # overlong garbage must not wrap into a valid command
+    # overlong garbage must not wrap into a valid command...
     rx3 = Receiver()
-    rx3.feed(b"m" + b"9" * 40 + b"\n", t0)
-    assert rx3.us(t0) == STOP_US, "overlong payload must be dropped"
+    rx3.feed(b"m" + b"9" * 40 + b"\n")
+    assert rx3.us() == STOP_US, "overlong payload must be dropped"
 
-    # ...and must not RESYNC mid-line into one either
+    # ...nor resync mid-line into one
     rx4 = Receiver()
-    rx4.feed(b"x" * 20 + b"m600\n", t0)
-    assert rx4.us(t0) == STOP_US, "a poisoned line must be discarded entirely"
-    rx4.feed(b"m600\n", t0)          # but the NEXT line still works
-    assert rx4.us(t0) > STOP_US, "recovery after a poisoned line"
+    rx4.feed(b"x" * 20 + b"m600\n")
+    assert rx4.us() == STOP_US, "a poisoned line must be discarded entirely"
+    rx4.feed(b"m600\n")                   # but the NEXT line still works
+    assert rx4.us() > STOP_US, "recovery after a poisoned line"
 
     srv.shutdown()
     print("ok")
