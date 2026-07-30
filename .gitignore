@@ -11,6 +11,12 @@ output/
 *.bin
 *.map
 
+# Captured EMG session logs — large (tens of MB/session) and produced on the
+# bench, not source. The reference trials the tests and answer key need are
+# already tracked; new captures stay local. `git add -f` to keep a curated one.
+# (Does not match data/answer_key/*.csv — those live in a subdir and stay tracked.)
+data/*.csv
+
 # Python
 __pycache__/
 *.pyc
