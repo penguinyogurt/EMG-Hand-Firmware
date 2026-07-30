@@ -61,21 +61,31 @@ const float CLOSE_BOOST = 1.5f;
 const int CLOSE_SIGN = +1;    // +1: positive intent -> pulses above neutral.
                               // Flip to -1 if "close" turns out to open.
 const int DEADBAND   = 20;    // |intent| below this = true stop
-const int SLEW_US    = 12;    // max pulse-width change per control tick
+const int SLEW_US    = 12;    // open/return ramp: max pulse change per control tick
+// Closing ramps faster so a grip engages quickly, which matters with weak EMG.
+// Top speed is unchanged (still clamped at MAX_US) — this only speeds the ramp
+// UP to it: full close reaches top speed in 600/20*20 = 600 ms vs 1000 ms at 12.
+// Assumes CLOSE_SIGN=+1 (close = rising pulse). MUST MATCH the sender's
+// SERVO_SLEW_CLOSE, which mirrors this for the travel estimate.
+const int SLEW_CLOSE_US = 20; // closing ramp, ~40% quicker to full speed
 
 // ---- Link watchdog ----
 const uint32_t LINK_TIMEOUT_MS = 300;   // 15 missed 50 Hz packets
 const uint32_t CONTROL_MS      = 20;    // servo update period (50 Hz)
 
-// ---- Manual override (tools/motor_debug.py over USB serial) ----
-// Command: "m<intent>\n", intent -1000..1000, e.g. "m600" / "m-600" / "m0".
-// DEADMAN: every command only buys MANUAL_HOLD_MS of authority. The web page
-// re-sends while a button is held, so a closed tab, a crashed browser, or an
-// unplugged cable all stop the motor within 400 ms on their own. Manual never
-// needs an explicit "release" to be safe — silence IS the safe state.
-const uint32_t MANUAL_HOLD_MS = 400;
+// ---- Manual jog (tools/motor_debug.py over USB serial) ----
+// This is a SUPERVISED DEBUG path, latched and deliberately without a safety
+// net, so it is maximally sensitive to the operator: a command drives at once
+// and HOLDS at exactly that until the next command, like the reference sketch.
+//   m<intent>  drive; intent -1000..1000. m0 = stop and stay stopped.
+//   a          hand control back to the EMG (auto) path
+// There is NO deadman: the ONLY thing that stops the motor is an explicit m0
+// (the browser sends it on button release, STOP, blur, tab-hide, disconnect).
+// Manual jog also bypasses the open travel clamp and the slew limiter, because
+// both fight responsiveness and the operator is watching. The EMG path keeps
+// both. `a` (sent when the jog page/server closes) returns to EMG control.
 int16_t  manualIntent  = 0;
-uint32_t manualUntilMs = 0;
+bool     manualActive  = false;   // latched: true from the first m until an `a`
 char     cmdBuf[16];
 uint8_t  cmdLen = 0;
 bool     cmdBad = false;      // current line overflowed -> ignore it entirely
@@ -153,16 +163,23 @@ int intentToUs(int intent) {
   return constrain(STOP_US + off, MIN_US, MAX_US);
 }
 
-// Parse "m<intent>\n" from USB serial. Anything else is ignored, so stray
+// Parse one command line from USB serial. Anything else is ignored, so stray
 // characters from a serial monitor cannot move the motor.
+//   m<intent>  manual jog: drive and hold (m0 = stop and hold)
+//   a          return control to the EMG (auto) path
 void pollSerial() {
   while (Serial.available()) {
     char c = Serial.read();
     if (c == '\n' || c == '\r') {
-      if (!cmdBad && cmdLen >= 2 && cmdBuf[0] == 'm') {
+      if (!cmdBad && cmdLen >= 1) {
         cmdBuf[cmdLen] = '\0';
-        manualIntent  = constrain(atoi(cmdBuf + 1), -1000, 1000);
-        manualUntilMs = millis() + MANUAL_HOLD_MS;
+        if (cmdBuf[0] == 'm' && cmdLen >= 2) {
+          manualIntent = constrain(atoi(cmdBuf + 1), -1000, 1000);
+          manualActive = true;         // latched; only `a` hands back to EMG
+        } else if (cmdLen == 1 && cmdBuf[0] == 'a') {
+          manualActive = false;
+          manualIntent = 0;
+        }
       }
       cmdLen = 0; cmdBad = false;
     } else if (cmdBad) {
@@ -211,7 +228,7 @@ void loop() {
   nextCtrlMs = now + CONTROL_MS;
 
   bool linkUp = (rxCount > 0) && (now - lastRxMs <= LINK_TIMEOUT_MS);
-  bool manual = (int32_t)(now - manualUntilMs) < 0;
+  bool manual = manualActive;
 
   // Decide target pulse width, safest-first.
   int targetUs;
@@ -219,19 +236,20 @@ void loop() {
   else if (!linkUp || !rxCalibrated) targetUs = STOP_US;   // failsafe / not ready
   else                               targetUs = intentToUs(rxIntent);
 
-  // Open limit: opening can only undo the closing we actually did, so it can
-  // never wind past full-open. Closing is deliberately unbounded - you control
-  // how far to close.
-  // MANUAL BYPASSES THIS ON PURPOSE. gripDrive is dead-reckoned and can drift; if
-  // it reads 0 while the hand is actually still closed, the clamp would refuse
-  // to open and there would be no way back. Manual is the recovery path, so it
-  // must be able to drive open regardless. The slew limit still applies.
+  // Open travel limit — EMG PATH ONLY. Opening there can only undo the closing
+  // actually commanded, so it never winds past full-open. Manual jog bypasses
+  // this on purpose: the operator is watching, and the clamp would refuse to
+  // open a hand whose dead-reckoned estimate has drifted to zero.
   if (!manual && gripDrive <= 0.0f && (targetUs - STOP_US) * CLOSE_SIGN < 0)
     targetUs = STOP_US;
 
-  // Slew-limit toward the target so intent jumps can't slam the mechanism.
-  if      (curUs < targetUs) curUs = min(curUs + SLEW_US, targetUs);
-  else if (curUs > targetUs) curUs = max(curUs - SLEW_US, targetUs);
+  // Slew limit — EMG PATH ONLY, so an intent jump can't slam the mechanism.
+  // Manual writes the target DIRECTLY: a jog has to respond the instant a button
+  // is pressed or released, which a 1 s slew ramp would blunt. curUs still moves,
+  // so when `a` hands back to EMG the slew resumes from wherever the jog left it.
+  if (manual)                curUs = targetUs;
+  else if (curUs < targetUs) curUs = min(curUs + SLEW_CLOSE_US, targetUs); // closing
+  else if (curUs > targetUs) curUs = max(curUs - SLEW_US, targetUs);       // opening
   drive.writeMicroseconds(curUs);
 
   // Integrate what we actually commanded (not the raw intent - slew limiting
@@ -252,7 +270,7 @@ void loop() {
                   manual ? (int)manualIntent : (int)rxIntent,
                   manual ? "MANUAL" : STATE_NAMES[st], rxCalibrated ? 1 : 0,
                   curUs, (int)(gripDrive / TRAVEL_NOMINAL_S * 100),
-                  manual ? "[manual override] " : "",
+                  manual ? "[manual jog] " : "",
                   (linkUp || manual) ? "" : "*** LINK LOST -> NEUTRAL ***");
   }
 }

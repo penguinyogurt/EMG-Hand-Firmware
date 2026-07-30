@@ -5,18 +5,24 @@
     python tools/motor_debug.py --port COM7      # then open http://localhost:8080
 
 Browser -> this server -> USB serial -> receiver's "m<intent>" command. The
-ESP-NOW radio is not involved at all, so nothing here can destabilise the link
-between the two boards.
+ESP-NOW radio is not involved, so nothing here can disturb the link between the
+two boards.
 
-SAFETY MODEL: hold-to-run with a firmware deadman.
-Each "m<intent>" only buys MANUAL_HOLD_MS (400 ms) of authority on the receiver.
-The page re-sends every 120 ms while a button is held, so a released button, a
-closed tab, a crashed browser, a yanked USB cable or a killed server all stop
-the motor within 400 ms without anything having to send a stop. Silence is the
-safe state. The explicit stops the page sends are belt-and-braces on top.
+MODEL: latched, and deliberately WITHOUT a safety net, so it is as responsive as
+the operator's input. This is a supervised debug jog, not the prosthetic control
+path.
 
-The receiver's slew limiter still applies, so a jump from full open to full
-close cannot slam the mechanism.
+  * press a button  -> one "m<intent>" is sent; the receiver drives and HOLDS
+    at exactly that until the next command. No repeat loop, so a press moves the
+    motor immediately with nothing between the button and the servo.
+  * release          -> one "m0" is sent; the motor stops and stays stopped.
+
+The ONLY thing that stops the motor is that m0. So the page sends it through
+every path a release can take — button up, pointer up anywhere, a mouse move
+with no button held, focus loss, tab hide, context menu — and the server sends
+"m0" then "a" (hand control back to the EMG path) when it exits. There is no
+firmware deadman: if every one of those failed the motor would keep running, and
+that is the accepted trade for a jog that never lags behind a button.
 """
 import argparse
 import json
@@ -31,7 +37,6 @@ import serial
 ser = None
 ser_lock = threading.Lock()
 telemetry = deque(maxlen=40)
-last_cmd = {"v": 0, "t": 0.0}
 
 PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -72,8 +77,8 @@ PAGE = """<!doctype html>
 </style>
 <div class="wrap">
   <h1><span class="dot" id="dot"></span>servo jog</h1>
-  <p class="sub">Hold a button to drive. Release — or close this tab — and the
-     motor stops within 400&nbsp;ms.</p>
+  <p class="sub">Hold a button to drive. Release, or leave this page, and it
+     stops. Supervised debug — no travel limit and no auto-stop timer.</p>
   <label>speed
     <input type="range" id="speed" min="100" max="1000" step="50" value="500">
     <span id="spd">500</span>
@@ -88,36 +93,38 @@ PAGE = """<!doctype html>
 </div>
 <script>
 const speed = document.getElementById('speed'), spd = document.getElementById('spd');
-speed.oninput = () => spd.textContent = speed.value;
-let timer = null, active = 0;
+speed.oninput = () => { spd.textContent = speed.value; if (active) drive(); };
+let active = 0;
 
+// Fire-and-forget: one request per state change. The receiver latches it, so
+// there is no repeat loop and a press reaches the servo with nothing in between.
 function send(v) { fetch('/cmd?v=' + v).catch(() => {}); }
+function drive() { send(active * parseInt(speed.value, 10)); }
 
 function start(dir) {
   if (active === dir) return;
   active = dir;
-  stopTimer();
-  const tick = () => send(dir * parseInt(speed.value, 10));
-  tick();                                  // fire immediately, no lag on press
-  timer = setInterval(tick, 120);          // < the 400 ms firmware deadman
+  drive();
 }
-function stopTimer() { if (timer) { clearInterval(timer); timer = null; } }
-function halt() { active = 0; stopTimer(); send(0); }
-
-function bind(el, dir) {
-  el.addEventListener('pointerdown', e => { e.preventDefault(); start(dir); });
-  el.addEventListener('pointerup', halt);
-  el.addEventListener('pointercancel', halt);
-  el.addEventListener('pointerleave', halt);
+function halt() {
+  active = 0;
+  send(0);                                   // STOP is always sent, unconditionally
 }
-bind(document.getElementById('open'), -1);
-bind(document.getElementById('close'), +1);
-document.getElementById('stop').addEventListener('pointerdown', halt);
 
-// Any loss of focus or visibility stops the motor. The firmware deadman would
-// catch it anyway; this just makes it instant.
+// A press starts; the RELEASE is what stops, and it is caught everywhere a
+// release can hide. pointerup on the button alone is not enough — implicit
+// pointer capture means a drag off the control, an interrupted touch or a
+// browser gesture can swallow it — so the release is caught at the window.
+document.getElementById('open').addEventListener('pointerdown', e => { e.preventDefault(); start(-1); });
+document.getElementById('close').addEventListener('pointerdown', e => { e.preventDefault(); start(+1); });
+document.getElementById('stop').addEventListener('pointerdown', e => { e.preventDefault(); halt(); });
+
+['pointerup', 'pointercancel'].forEach(ev => addEventListener(ev, halt, {passive: true}));
+// a mouse move with no button held means the release was missed entirely
+addEventListener('pointermove', e => { if (active !== 0 && e.buttons === 0) halt(); }, {passive: true});
 addEventListener('blur', halt);
 addEventListener('pagehide', halt);
+addEventListener('contextmenu', halt);
 document.addEventListener('visibilitychange', () => { if (document.hidden) halt(); });
 
 addEventListener('keydown', e => {
@@ -143,6 +150,16 @@ setInterval(async () => {
 """
 
 
+def write_cmd(text):
+    """One serial write, serialised against the reader."""
+    try:
+        with ser_lock:
+            ser.write(text.encode())
+        return True
+    except Exception:
+        return False
+
+
 def reader():
     """Drain the receiver's telemetry so the port never backs up."""
     buf = b""
@@ -165,6 +182,10 @@ def reader():
 
 
 class Handler(BaseHTTPRequestHandler):
+    # HTTP/1.1 so the browser reuses one connection. On 1.0 it opened a fresh TCP
+    # connection for every request, which was most of where the jog lag came from.
+    protocol_version = "HTTP/1.1"
+
     def _send(self, body, ctype="text/html; charset=utf-8"):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(200)
@@ -178,30 +199,26 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         if u.path == "/":
             return self._send(PAGE)
+        q = parse_qs(u.query)
+
         if u.path == "/cmd":
             try:
-                v = int(parse_qs(u.query).get("v", ["0"])[0])
+                v = int(q.get("v", ["0"])[0])
             except ValueError:
                 v = 0
             v = max(-1000, min(1000, v))
-            try:
-                with ser_lock:
-                    ser.write(f"m{v}\n".encode())
-                last_cmd.update(v=v, t=time.time())
-            except Exception as e:
-                return self._send(json.dumps({"ok": False, "err": str(e)}),
-                                  "application/json")
+            write_cmd(f"m{v}\n")            # latched by the receiver; no repeat
             return self._send(json.dumps({"ok": True, "v": v}), "application/json")
+
         if u.path == "/telemetry":
             return self._send(json.dumps({
                 "lines": list(telemetry)[-12:],
                 "open": bool(ser and ser.is_open),
-                "last": last_cmd["v"],
             }), "application/json")
         self.send_error(404)
 
     def log_message(self, *a):
-        pass            # the jog loop is ~8 requests/second; don't spam the console
+        pass            # jog requests are frequent; don't spam the console
 
 
 def main():
@@ -227,7 +244,7 @@ def main():
         pass
     finally:
         try:
-            ser.write(b"m0\n")      # explicit stop; the deadman covers us anyway
+            ser.write(b"m0\na\n")   # stop, then hand control back to the EMG path
             ser.close()
         except Exception:
             pass

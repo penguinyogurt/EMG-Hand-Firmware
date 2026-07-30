@@ -21,7 +21,7 @@
  *   ca / cb : pick which channel drives intent (A=raw bipolar, B=envelope)
  *
  * Wiring:
- *   raw bandpass out ---> GPIO34 (ADC1_CH6, input-only)
+ *   raw bandpass out ---> GPIO32 (ADC1_CH4)   [moved from GPIO34, see PIN_RAW]
  *   peak detector out --> GPIO35 (ADC1_CH7, input-only)
  *   circuit GND -------> ESP32 GND   (shared ground is mandatory)
  * ADC1 only: ADC2 is unusable while WiFi is on, and WiFi stays on for ESP-NOW.
@@ -39,8 +39,14 @@
 #include <esp_wifi.h>
 
 // ---- Pins / sampling ----
-const int      PIN_RAW    = 34;   // raw bandpass (biased to ~1.65 V)
-const int      PIN_ENV    = 35;   // peak detector envelope
+// PIN_RAW moved 34 -> 32 to isolate a noise fault: on 07-28 chA rested at ~0
+// (not mid-rail) and grabbed chB's charge whenever chB railed — the signature
+// of a floating / disconnected input on GPIO34, not a working front end. GPIO32
+// is a clean ADC1 channel (ADC1_CH4). If the noise FOLLOWS the wire to 32, the
+// fault is the wiring or the front-end output; if 32 is clean, GPIO34 itself is
+// the problem. **Move the raw-bandpass wire from GPIO34 to GPIO32 before use.**
+const int      PIN_RAW    = 32;   // raw bandpass (biased to ~1.65 V), ADC1_CH4
+const int      PIN_ENV    = 35;   // peak detector envelope, ADC1_CH7 (input-only)
 const uint32_t SAMPLE_HZ  = 500;
 const uint32_t SAMPLE_US  = 1000000UL / SAMPLE_HZ;
 const int      OVERSAMPLE = 4;    // average N reads to cut noise
@@ -61,7 +67,13 @@ const int      ADC_MAX    = 4095; // 12-bit
 // the hand shut for the whole run. That failure is what the ratio prevents.
 const float T_ON_R   = 1.16f;   // ratio above which we start closing
 const float T_OFF_R  = 1.075f;  // ...and below which we release (hysteresis)
-const float T_FULL_R = 1.90f;   // full grip force at this ratio
+const float T_FULL_R = 1.90f;   // ratio at which the grip mapping would hit full
+// Grip-force gain: how strongly a given contraction maps to grip force/speed.
+// >1 means the SAME EMG signal commands a stronger intent — full grip is reached
+// at a lower activation. This is force scaling only; it does NOT touch the
+// on/off detection (T_ON_R/T_OFF_R), so the validated dualrate behaviour and its
+// quiet% are unchanged. Tune freely; the frac clamp keeps intent within CLOSE_MIN..1000.
+const float GRIP_GAIN = 1.2f;   // 1.2 = 20% stronger grip for the same signal
 const float FAST_MS      = 40.0f;   // fast envelope; lag here is response latency
 const float SLOW_DOWN_S  = 0.8f;    // floor falls fast (release / post-brown-out)
 const float SLOW_UP_S    = 6.0f;    // ...and rises slowly, so a grip isn't absorbed
@@ -84,7 +96,14 @@ const uint32_t OPEN_DWELL_MS = 2000;   // full relax this long -> hand opens
 // full open took 40 s and got truncated. At 1000 the ratio is exactly
 // CLOSE_BOOST: closing stays 1.5x quicker than opening, as intended.
 const int      OPEN_SPEED    = 1000;   // intent magnitude while opening
-const int      CLOSE_MIN     = 250;    // weakest close intent once engaged
+const int      CLOSE_MIN     = 450;    // baseline grip once engaged. Raised from
+                                       // 250 because the EMG here is weak: a light
+                                       // contraction only reaches a low `frac`, so
+                                       // the FLOOR is what it mostly grips at. 450
+                                       // makes a weak grip usable. Trade-off: any
+                                       // trigger (including a false one) now grips
+                                       // this hard, and graded range narrows to
+                                       // 450..1000. Lower it if it feels grabby.
 
 // Opening used to run for a FIXED OPEN_DRIVE_MS (2500 ms). Closing has no time
 // limit - you close for as long as you flex - so the two never balanced: at
@@ -113,7 +132,9 @@ const int      CLOSE_MIN     = 250;    // weakest close intent once engaged
 // almost immediately, so an open could never give back what a close put in.
 // MUST MATCH the receiver's TRAVEL_CLAMP_S.
 const float    TRAVEL_CLAMP_S  = 36.0f;  // drive-units for full open -> closed
-const float    SERVO_SLEW_TICK = 0.03f; // = SLEW_US/SPEED_SPAN on the receiver
+const float    SERVO_SLEW_TICK  = 0.03f; // opening: = SLEW_US/SPEED_SPAN on receiver
+const float    SERVO_SLEW_CLOSE = 0.05f; // closing: = SLEW_CLOSE_US/SPEED_SPAN,
+                                         // mirrors the receiver's faster close ramp
 const int      SERVO_DEADBAND  = 20;    // MUST MATCH the receiver's DEADBAND
 const float    CLOSE_BOOST     = 1.5f;  // MUST MATCH the receiver's CLOSE_BOOST.
                                         // Closing drives 1.5x faster than opening,
@@ -313,7 +334,8 @@ void intentTick(int raw) {
         if (aboveOnMs >= DEBOUNCE_MS) ist = ST_CLOSING;
         break;
       case ST_CLOSING: {
-        float frac = constrain((sig - T_ON_R) / (T_FULL_R - T_ON_R), 0.0f, 1.0f);
+        float frac = constrain((sig - T_ON_R) / (T_FULL_R - T_ON_R) * GRIP_GAIN,
+                               0.0f, 1.0f);
         intent = CLOSE_MIN + (int)(frac * (1000 - CLOSE_MIN));
         if (belowOffMs >= RELAX_MS) ist = ST_HOLDING;      // latch the grip
         break;
@@ -346,8 +368,8 @@ void intentTick(int raw) {
   // deliberate, and the matching open must be able to unwind all of it.
   float want = (abs(intent) < SERVO_DEADBAND) ? 0.0f : intent / 1000.0f;
   if (want > 0.0f) want *= CLOSE_BOOST;      // closing is the faster direction
-  if      (cmdFrac < want) cmdFrac = min(cmdFrac + SERVO_SLEW_TICK, want);
-  else if (cmdFrac > want) cmdFrac = max(cmdFrac - SERVO_SLEW_TICK, want);
+  if      (cmdFrac < want) cmdFrac = min(cmdFrac + SERVO_SLEW_CLOSE, want); // closing
+  else if (cmdFrac > want) cmdFrac = max(cmdFrac - SERVO_SLEW_TICK, want);  // opening
   if (gripEst <= 0.0f && cmdFrac < 0.0f) cmdFrac = 0.0f;   // receiver's open clamp
   gripEst += cmdFrac * (TICK_MS / 1000.0f);
   if (gripEst < 0.0f)           gripEst = 0.0f;
