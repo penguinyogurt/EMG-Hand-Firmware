@@ -1,4 +1,4 @@
-# BME-261
+# EMG Hand Firmware
 
 EMG-controlled servo grip. An ESP32 samples an analog EMG front-end, turns the
 signal into a grip *intent*, and sends it over ESP-NOW to a second ESP32 that
